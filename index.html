@@ -251,7 +251,7 @@
 <!-- 暗い画面 -->
 <div class="cover" id="noVideo">
   <b>⚠ 映像が録れていません</b>
-  <p>いまの録画は、音だけになっています。<br>録画を止めて、アプリを開き直してから撮り直してください。<br>（直らないときは、設定の画質を「軽い（HD）」にしてみてください）</p>
+  <p id="noVideoMsg"></p>
   <button id="btnNoVideo">わかった</button>
 </div>
 <div class="cover" id="dimCover">
@@ -277,7 +277,7 @@
 
 <script>
 "use strict";
-const VERSION = "2.1";
+const VERSION = "2.2";
 document.getElementById("verBadge").textContent = "v" + VERSION;
 
 // ---------- 調整できる数字 ----------
@@ -686,6 +686,17 @@ async function startRecording() {
   starting = true;
   btnRec.disabled = true;
   await keepScreenOn();
+  // v2.2：ピーの前に2秒だけ試し撮りして、映像が本当に録れる形式を選ぶ（12/1 本人のスマホで、何も録れていなかった）
+  setStatus("カメラで映像が録れるか確かめています…（2〜5秒）");
+  const pick = await pickWorkingMime(mimeType);
+  if (!pick.ok) {
+    starting = false; btnRec.disabled = false;
+    noVideoAlarm("このスマホでは、波撮りカメラで映像を録れませんでした。<br>今日は、スマホにもともと入っている「カメラ」アプリで撮ってください。<br>録画を始めるのと同時にカシオをスタートすれば、パソコンの「波を切り出す」で使えます。");
+    return;
+  }
+  if (pick.type !== mimeType) setStatus("このスマホは mp4 では映像が録れないので、webm 形式で録ります");
+  mimeType = pick.type;
+  if (!stream) { starting = false; btnRec.disabled = false; setStatus("カメラが止まったので、録画を始められませんでした", true); return; }
   await countdown();
   starting = false;
   btnRec.disabled = false;
@@ -799,6 +810,38 @@ async function startSegment() {
   curSeg = seg;
 }
 
+// ---------- v2.2：録画を始める前の試し撮り ----------
+// 2秒ほど録って、出てきたデータの大きさを見る。映像があれば数MB、音だけなら数十KB、何もなければ0
+const VIDEO_MIN_BYTES = 120000;
+function probeBytes(type) {
+  return new Promise(done => {
+    let bytes = 0, r, finished = false;
+    const end = () => { if (!finished) { finished = true; done(bytes); } };
+    try {
+      const opts = { videoBitsPerSecond: QUALITY[selQuality.value].bps, audioBitsPerSecond: 128000 };
+      if (type) opts.mimeType = type;
+      r = new MediaRecorder(stream, opts);
+    } catch { return done(-1); }
+    r.ondataavailable = e => { if (e.data) bytes += e.data.size; };
+    r.onstop = () => setTimeout(end, 50);
+    r.onerror = () => {};
+    try { r.start(500); } catch { return done(-1); }
+    setTimeout(() => { try { r.stop(); } catch { end(); } }, 2200);
+    setTimeout(end, 4500);   // 止まる合図が来なくても先へ進む
+  });
+}
+async function pickWorkingMime(first) {
+  const webm = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"].filter(t => MediaRecorder.isTypeSupported(t));
+  const list = [first, ...webm.filter(t => t !== first)].slice(0, 3);
+  for (const t of list) {
+    if (!stream) break;
+    const b = await probeBytes(t);
+    if (b >= VIDEO_MIN_BYTES) return { ok: true, type: t, bytes: b };
+    if (t.includes("mp4")) localStorage.setItem("nr_avoid_mp4", "1");
+  }
+  return { ok: false, type: first };
+}
+
 // ---------- v2.1：映像が入っているかの見張り ----------
 // 11/27：本人のスマホで「mp4 で録れる」と返事があったのに、映像が入らず音だけの録画になった。
 // はじめの約10秒で ①大きさ（音だけなら0.1MBほど、映像があれば数MB）②中身（映像の幅）を確かめ、
@@ -818,6 +861,10 @@ async function checkVideo(seg, rec, chunks) {
   const noVideo = perSec < 60000 || width === 0;   // 1秒に60KB未満（音だけの大きさ）か、映像の幅が0
   if (!recording || rec !== recorder) return;       // もう止めた・次の区切りへ進んだ
   if (!noVideo) { videoChecked = true; return; }
+  onNoVideo();
+}
+// 映像が入っていないと分かったとき：mp4 なら webm に切りかえて録り直す。それでもだめなら知らせる
+function onNoVideo() {
   videoFails++;
   if (mimeType.includes("mp4")) {
     localStorage.setItem("nr_avoid_mp4", "1");
@@ -834,8 +881,10 @@ async function checkVideo(seg, rec, chunks) {
   noVideoAlarm();
 }
 $("btnNoVideo").onclick = () => $("noVideo").classList.remove("show");
-function noVideoAlarm() {
-  setStatus("⚠⚠ 映像が録れていません（音だけになっています）。録画を止めて、アプリを開き直してから撮り直してください", true);
+function noVideoAlarm(html) {
+  setStatus("⚠⚠ 映像が録れていません。録画を止めて、スマホの「カメラ」アプリで撮ってください", true);
+  // 中身はこのアプリが決めた文だけ（入力された文字は入れない）
+  $("noVideoMsg").innerHTML = html || "いまの録画には、映像が入っていません。<br>録画を止めて、スマホにもともと入っている「カメラ」アプリで撮ってください。<br>録画を始めるのと同時にカシオをスタートすれば、パソコンの「波を切り出す」で使えます。";
   setDim(false);
   $("noVideo").classList.add("show");
   try {   // 気づけるように、ピピピと3回鳴らす
@@ -865,6 +914,8 @@ function tick() {
   $("dimTime").textContent = t;
   // v2.0：自動で画面を暗くする（海に入っている間に押し忘れても、電池と熱を守る）
   if (dimAt && now >= dimAt && !$("dimCover").classList.contains("show")) { setDim(true); dimAt = 0; }
+  // v2.2：始めて15秒たってもデータが1つも書きこまれていなければ、映像が録れていない（12/1 の見落としをふさぐ）
+  if (!videoChecked && curSeg && recorder && curSeg.size === 0 && now - curSeg.t0 > 15000) { videoChecked = true; onNoVideo(); }
   if (curSeg && recorder && recorder.state === "recording" && now - curSeg.t0 >= SEG_SEC * 1000) {
     recorder.stop();
     startSegment().catch(() => restartAfterTrouble());
