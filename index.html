@@ -120,6 +120,9 @@
   #dimTime { font-size: 40px; font-variant-numeric: tabular-nums; }
   #dimMsg { font-size: 14px; margin-top: 12px; }
   #dimBat { font-size: 15px; margin-top: 10px; }
+  .vidHealth { font-size: 15px; text-align: center; margin: 4px 0; min-height: 1em; }
+  .vidHealth.ok { color: #7ee2a8; } .vidHealth.ng { color: #ff8a80; font-weight: bold; }
+  #dimHealth.ok { color: #2f5f45; }   /* 暗い画面では目立たせない（電池の節約）。だめなときだけ赤く */
   #playCover { background: rgba(0,0,0,.94); }
   #cutCover { background: rgba(0,0,0,.92); }
   #cutCanvas { max-width: 100%; max-height: 50vh; background: #000; border-radius: 8px; }
@@ -155,6 +158,7 @@
 <div id="peekNote">↑ パソコンで拡大したときの見え方（映像をさわると枠が動きます）</div>
 
 <div id="elapsed">0:00:00</div>
+<div class="vidHealth" id="vidHealth"></div>
 <div id="status"></div>
 
 <button id="btnRec" disabled>● 録画スタート</button>
@@ -258,6 +262,7 @@
   <div id="dimTime">0:00:00</div>
   <div id="dimMsg">録画中です。2回タップで元の画面に戻ります</div>
   <div id="dimBat"></div>
+  <div class="vidHealth" id="dimHealth"></div>
 </div>
 
 <!-- スマホで切り出し中 -->
@@ -277,7 +282,7 @@
 
 <script>
 "use strict";
-const VERSION = "2.2";
+const VERSION = "2.3";
 document.getElementById("verBadge").textContent = "v" + VERSION;
 
 // ---------- 調整できる数字 ----------
@@ -309,6 +314,8 @@ let starting = false;     // カウントダウン中
 let mimeType = "";
 let videoChecked = false; // v2.1：この録画で「映像が入っているか」をもう確かめたか
 let videoFails = 0;       // 映像が入っていなかった回数（形式を切りかえるたびに増える）
+let lastVideoOk = 0;      // v2.3：最後に「映像が入っている」と確かめた時刻
+let rateMark = null;      // v2.3：30秒ごとの見張り用 {bytes, t}（いまの区切りでどれだけ増えたか）
 let T0 = 0;               // 「ピー」の瞬間（＝時計のストップウォッチの0秒）
 let sessionId = "";       // 1回の録画のまとまりの名前（始めた日時）
 let segNo = 0;
@@ -379,6 +386,8 @@ function fmtLong(sec) {
   const m = Math.round(sec / 60);
   return m >= 60 ? Math.floor(m / 60) + "時間" + (m % 60) + "分" : m + "分";
 }
+// v2.3：区切りに映像が入っていないか（5秒以上あって、1秒あたり60KB未満なら音だけの大きさ）
+const isNoVideo = s => s.dur > 5 && s.size / s.dur < 60000;
 function fmtSize(bytes) {
   const mb = bytes / 1024 / 1024;
   return mb >= 1000 ? (mb / 1024).toFixed(1) + "GB" : Math.round(mb) + "MB";
@@ -673,7 +682,7 @@ async function startRecording() {
   // v2.1：mp4 で映像が録れなかったスマホは、次から webm にする（11/27 本人のスマホで mp4 が音だけになった）
   const avoidMp4 = localStorage.getItem("nr_avoid_mp4") === "1";
   mimeType = candidates.filter(t => !(avoidMp4 && t.includes("mp4"))).find(t => MediaRecorder.isTypeSupported(t)) || "";
-  videoChecked = false; videoFails = 0;
+  videoChecked = false; videoFails = 0; lastVideoOk = 0; rateMark = null;
 
   const free = await freeBytes();
   if (free !== null && free < MIN_FREE * 2) {
@@ -741,6 +750,7 @@ function stopRecording(message, warn) {
   recBadge.classList.remove("on");
   selQuality.disabled = selCam.disabled = chkMic.disabled = false;
   setDim(false);
+  showVideoHealth(Date.now());   // v2.3：録画を止めたら「映像 ✓」の表示を消す
   setStatus(message, warn);
 }
 function refreshAfterStop() { if (!recording) { renderList(); updateInfo(); } }
@@ -789,6 +799,8 @@ async function startSegment() {
   seg.t0 = Date.now();
   rec.onstart = () => { seg.t0 = Date.now(); seg.offset = (seg.t0 - T0) / 1000; };
   seg.probe = [];
+  videoChecked = false;                 // v2.3：区切りごとに、はじめの約10秒で映像を確かめ直す
+  rateMark = { bytes: 0, t: Date.now() };
   rec.ondataavailable = e => {
     if (!e.data || !e.data.size) return;
     const i = seg.n++;
@@ -860,12 +872,19 @@ async function checkVideo(seg, rec, chunks) {
   } catch { /* 読めなくても大きさで決める */ }
   const noVideo = perSec < 60000 || width === 0;   // 1秒に60KB未満（音だけの大きさ）か、映像の幅が0
   if (!recording || rec !== recorder) return;       // もう止めた・次の区切りへ進んだ
-  if (!noVideo) { videoChecked = true; return; }
+  if (!noVideo) { videoChecked = true; lastVideoOk = Date.now(); return; }
   onNoVideo();
 }
 // 映像が入っていないと分かったとき：mp4 なら webm に切りかえて録り直す。それでもだめなら知らせる
 function onNoVideo() {
   videoFails++;
+  // v2.3：この録画で一度は映像が録れていた（＝形式は合っている）なら、形式は変えずにカメラを開き直す（2回まで）。
+  // 録画の途中で映像が止まったときは、海に入っていて画面を見られないので、知らせるだけにしない
+  if (lastVideoOk && videoFails <= 3) {
+    setStatus("⚠ 映像が止まっていたので、カメラを開き直して続きを撮っています", true);
+    restartAfterTrouble(true);
+    return;
+  }
   if (mimeType.includes("mp4")) {
     localStorage.setItem("nr_avoid_mp4", "1");
     const next = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"].find(t => MediaRecorder.isTypeSupported(t));
@@ -916,6 +935,16 @@ function tick() {
   if (dimAt && now >= dimAt && !$("dimCover").classList.contains("show")) { setDim(true); dimAt = 0; }
   // v2.2：始めて15秒たってもデータが1つも書きこまれていなければ、映像が録れていない（12/1 の見落としをふさぐ）
   if (!videoChecked && curSeg && recorder && curSeg.size === 0 && now - curSeg.t0 > 15000) { videoChecked = true; onNoVideo(); }
+  // v2.3：30秒ごとに、いまの区切りのデータが映像のぶんだけ増えているかを見る（途中で映像が止まったのに気づく）
+  if (rateMark && curSeg && recorder && recorder.state === "recording" && !restarting && now - rateMark.t >= 30000) {
+    const per = (curSeg.size - rateMark.bytes) / ((now - rateMark.t) / 1000);
+    rateMark = { bytes: curSeg.size, t: now };
+    if (now - curSeg.t0 > 25000) {
+      if (per >= 60000) lastVideoOk = now;
+      else onNoVideo();
+    }
+  }
+  showVideoHealth(now);
   if (curSeg && recorder && recorder.state === "recording" && now - curSeg.t0 >= SEG_SEC * 1000) {
     recorder.stop();
     startSegment().catch(() => restartAfterTrouble());
@@ -929,13 +958,23 @@ function tick() {
   }
 }
 
+// v2.3：録画中の画面（暗い画面にも）に「映像が録れているか」を出す
+function showVideoHealth(now) {
+  let text = "", cls = "";
+  if (!recording) text = "";
+  else if (!lastVideoOk) text = "映像を確かめています…";
+  else if (now - lastVideoOk < 75000) { text = "映像 ✓ 録れています（" + Math.round((now - lastVideoOk) / 1000) + "秒前に確認）"; cls = "ok"; }
+  else { text = "⚠ 映像の確認ができていません（" + Math.round((now - lastVideoOk) / 60000) + "分）"; cls = "ng"; }
+  for (const id of ["vidHealth", "dimHealth"]) { const el = $(id); el.textContent = text; el.className = "vidHealth " + cls; }
+}
+
 // ---------- 途中で切れたときの立て直し ----------
 // 画面を消した・ほかのアプリへ行った・カメラを取られた、のあとで続きを撮る。
 // 区切りごとに「ピーから何秒目か」を持っているので、間があいても時計とはずれない
 function onTrackLost() { if (recording) restartAfterTrouble(); }
 
 let restarting = false;
-async function restartAfterTrouble() {
+async function restartAfterTrouble(forceReopen) {
   if (restarting || !recording) return;
   if (document.visibilityState !== "visible") return; // 戻ってきたときにやり直す
   restarting = true;
@@ -943,7 +982,8 @@ async function restartAfterTrouble() {
   try {
     if (recorder && recorder.state !== "inactive") recorder.stop();
     const track = stream && stream.getVideoTracks()[0];
-    if (!track || track.readyState !== "live") {
+    // v2.3：映像が止まっていたときは、カメラがまだ動いているように見えても開き直す
+    if (forceReopen || !track || track.readyState !== "live" || track.muted) {
       recording = false;            // openCamera は録画中は動かないので、いったん外す
       await openCamera();
       recording = true;
@@ -973,7 +1013,11 @@ async function keepScreenOn() {
   try {
     if ("wakeLock" in navigator && !wakeLock) {
       wakeLock = await navigator.wakeLock.request("screen");
-      wakeLock.addEventListener("release", () => { wakeLock = null; });
+      // v2.3：スマホが「画面をつけたまま」をやめても、録画中ならすぐ頼み直す（画面が消えると録画が止まるため）
+      wakeLock.addEventListener("release", () => {
+        wakeLock = null;
+        if (recording && document.visibilityState === "visible") setTimeout(keepScreenOn, 300);
+      });
     }
   } catch { /* 対応していない機種でも録画は続ける */ }
 }
@@ -1147,6 +1191,14 @@ async function renderList() {
     const sub = document.createElement("div");
     sub.className = "sub";
     const unsaved = list.filter(s => !s.saved);
+    // v2.3：映像が入っていない区切り（1秒あたり60KB未満＝音だけの大きさ）を数える
+    const noVid = list.filter(s => isNoVideo(s));
+    if (noVid.length) {
+      const warn = document.createElement("div");
+      warn.className = "sub"; warn.style.color = "#ff8a80"; warn.style.fontWeight = "bold";
+      warn.textContent = "⚠ 映像が入っていない区切りが " + noVid.length + " 本あります（" + noVid.map(s => pad(s.no) + "本目").join("・") + "）";
+      box.append(warn);
+    }
     sub.textContent = "長さ " + fmtClock(last.offset + last.dur) + "　／　" + list.length + "本　／　" + fmtSize(size)
       + (last.w ? "　／　" + last.w + "×" + last.h : "")
       + "　／　" + (unsaved.length ? "保存済み " + (list.length - unsaved.length) + "/" + list.length + "本" : "✅ ぜんぶ保存済み");
@@ -1190,7 +1242,8 @@ async function renderList() {
     for (const s of list) {
       const row = document.createElement("div");
       const name = document.createElement("span");
-      name.textContent = (s.saved ? "✅ " : "") + pad(s.no) + "本目　" + fmtClock(s.offset) + " から　" + fmtSize(s.size);
+      name.textContent = (s.saved ? "✅ " : "") + pad(s.no) + "本目　" + fmtClock(s.offset) + " から　" + fmtSize(s.size) + (isNoVideo(s) ? "　⚠ 映像なし" : "");
+      if (isNoVideo(s)) name.style.color = "#ff8a80";
       const bPlay = document.createElement("button");
       bPlay.textContent = "▶";
       bPlay.onclick = () => playSeg(s);
