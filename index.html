@@ -175,6 +175,13 @@
   <li>上がったら録画を止めて、下の一覧にラップを書き写す</li>
 </ol>
 
+<h2>録画の保存先</h2>
+<div class="set">
+  <div id="dirNow" style="font-size:15px;font-weight:bold;line-height:1.6"></div>
+  <button id="btnDir" style="width:100%;padding:12px;margin-top:8px;background:#12506a;font-size:16px">📁 保存先のフォルダを選ぶ</button>
+  <div class="note" id="dirNote">SDカードの中に「波撮り」などの新しいフォルダを作って選んでください。10分ごとに録画をそのフォルダへ書き出し、書けたのを確かめてから、アプリの中の分を消します。</div>
+</div>
+
 <h2>設定</h2>
 <div class="set">
   <label for="selQuality">画質</label>
@@ -242,8 +249,8 @@
 <div class="info">
   ・<b>録画中は画面を消さない・ほかのアプリに切りかえない</b>（切りかえている間は撮れません。戻ると自動で続きを撮ります）<br>
   ・直射日光でスマホが熱くなると、スマホ自身が録画を止めることがあります。<b>日かげに置く・タオルをかける</b>と長もちします<br>
-  ・録画は10分ごとに区切って、撮りながらスマホの中に保存します。途中で落ちても、それまでの分は残ります<br>
-  ・録画はこのアプリの中にあります。<b>「ぜんぶ保存」でダウンロードフォルダに出してから</b>パソコンへ移してください
+  ・<b>長く撮る日は、先に「録画の保存先」でSDカードのフォルダを選んでください</b>。10分ごとに書き出すので、途中で止まってもそれまでの分がふつうのファイルで残ります<br>
+  ・フォルダを選んでいないときは、録画はアプリの中にたまります。スマホの空きがなくなると消えることがあるので、<b>合計5GB（フルHDで約1時間）で自動で止まります</b>。終わったらすぐ「ぜんぶ保存」で出してください
 </div>
 
 <!-- カウントダウン -->
@@ -277,12 +284,13 @@
 <!-- 再生 -->
 <div class="cover" id="playCover">
   <video id="playVideo" controls playsinline></video>
+  <div id="playInfo" style="font-size:15px;line-height:1.6;margin-top:10px;min-height:1.6em"></div>
   <button id="playClose">とじる</button>
 </div>
 
 <script>
 "use strict";
-const VERSION = "2.3";
+const VERSION = "3.0";
 document.getElementById("verBadge").textContent = "v" + VERSION;
 
 // ---------- 調整できる数字 ----------
@@ -291,6 +299,9 @@ const params = new URLSearchParams(location.search);
 const SEG_SEC = Math.max(2, parseFloat(params.get("seg")) || 600); // 10分ごとに区切る
 const CHUNK_MS = Math.min(5000, SEG_SEC * 500);  // この間隔でスマホの中へ書きこむ
 const MIN_FREE = 300 * 1024 * 1024;              // 空きがこれを切ったら自動で止める
+// v3.0：フォルダへ出せていない録画を、アプリの中にためてよい上限（?cap=MB で変えられる・動作確認用）。
+// ブラウザは本当の空き容量を教えてくれず、空きがなくなると録画をまるごと消すことがある（12/22）。だから手前で止める
+const APP_CAP = (parseFloat(params.get("cap")) || 5 * 1024) * 1024 * 1024;
 const QUALITY = {
   "4k":  { w: 3840, h: 2160, bps: 24000000 },
   "fhd": { w: 1920, h: 1080, bps: 10000000 },
@@ -403,10 +414,12 @@ function setStatus(text, warn) {
 let db = null;
 function openDB() {
   return new Promise((ok, ng) => {
-    const req = indexedDB.open("nami-rec", 1);
+    const req = indexedDB.open("nami-rec", 2);
     req.onupgradeneeded = () => {
-      req.result.createObjectStore("segs", { keyPath: "id", autoIncrement: true });
-      req.result.createObjectStore("chunks", { keyPath: ["seg", "i"] });
+      const has = req.result.objectStoreNames;
+      if (!has.contains("segs")) req.result.createObjectStore("segs", { keyPath: "id", autoIncrement: true });
+      if (!has.contains("chunks")) req.result.createObjectStore("chunks", { keyPath: ["seg", "i"] });
+      if (!has.contains("kv")) req.result.createObjectStore("kv");   // v3.0：選んだ保存先フォルダを覚えておく
     };
     req.onsuccess = () => { db = req.result; ok(); };
     req.onerror = () => ng(req.error);
@@ -442,7 +455,8 @@ function dbListSegs() {
     tx.objectStore("segs").getAll().onsuccess = e => set(e.target.result);
   });
 }
-function dbGetBlob(seg) {
+async function dbGetBlob(seg) {
+  if (seg.inFolder) return folderFile(seg);   // v3.0：もうフォルダへ移した録画
   return dbTx("chunks", "readonly", (tx, set) => {
     tx.objectStore("chunks").getAll(segRange(seg.id)).onsuccess = e =>
       set(new Blob(e.target.result.map(c => c.blob), { type: seg.type }));
@@ -458,9 +472,151 @@ function dbDeleteSeg(id) {
 function segRecord(seg) {
   const r = { session: seg.session, no: seg.no, offset: seg.offset,
               dur: seg.dur, size: seg.size, type: seg.type, w: seg.w, h: seg.h, rot: seg.rot || "",
-              saved: !!seg.saved };
+              saved: !!seg.saved, inFolder: !!seg.inFolder };
+  if (seg.dir) r.dir = seg.dir;   // v3.0：移した先のフォルダ
   if (seg.id !== undefined) r.id = seg.id; // 最初の1回は番号をデータベースに付けてもらう
   return r;
+}
+
+// ---------- v3.0：録画をふつうのファイルとしてフォルダへ移す ----------
+const canFolder = "showDirectoryPicker" in window;
+let saveDir = null;        // 選んである保存先フォルダ
+let dirReady = false;      // この録画で、フォルダに書けると確かめたか
+let moveFailed = "";       // 最後に移せなかった理由（移せたら空にする）
+let moveChain = Promise.resolve();   // 1本ずつ順番に移すための列
+let moving = 0;            // 移す順番を待っている回数
+
+function kvGet(key) {
+  return dbTx("kv", "readonly", (tx, set) => { tx.objectStore("kv").get(key).onsuccess = e => set(e.target.result); });
+}
+function kvPut(key, val) { return dbTx("kv", "readwrite", tx => { tx.objectStore("kv").put(val, key); }); }
+function dbGetSeg(id) {
+  return dbTx("segs", "readonly", (tx, set) => { tx.objectStore("segs").get(id).onsuccess = e => set(e.target.result); });
+}
+function dbGetChunk(id, i) {
+  return dbTx("chunks", "readonly", (tx, set) => { tx.objectStore("chunks").get([id, i]).onsuccess = e => set(e.target.result); });
+}
+function dbChunkKeys(id) {
+  return dbTx("chunks", "readonly", (tx, set) => { tx.objectStore("chunks").getAllKeys(segRange(id)).onsuccess = e => set(e.target.result); });
+}
+// 「移した」の印を付けるのと、アプリの中の映像を消すのを、必ずいっしょに行う
+function dbMarkMoved(seg) {
+  return dbTx(["segs", "chunks"], "readwrite", tx => {
+    tx.objectStore("segs").put(segRecord(seg));
+    tx.objectStore("chunks").delete(segRange(seg.id));
+  });
+}
+// フォルダへ出せていない録画の合計（アプリの中にたまっている量）
+async function appBytes() {
+  return (await dbListSegs()).filter(s => !s.inFolder).reduce((a, s) => a + s.size, 0);
+}
+
+function showDir() {
+  $("dirNow").textContent = !canFolder ? "このブラウザでは、フォルダを選べません（アプリの中にためます）"
+    : saveDir ? "📁 " + saveDir.name + "（10分ごとに書き出します）" : "⚠ まだ選んでいません（アプリの中にためます）";
+  $("dirNow").style.color = saveDir ? "#7ee2a8" : "#ffb84d";
+  $("btnDir").hidden = !canFolder;
+  $("btnDir").textContent = saveDir ? "📁 保存先のフォルダを変える" : "📁 保存先のフォルダを選ぶ";
+}
+// 許可をもらう。ask = ボタンを押した直後だけ true にできる
+async function dirAllowed(dir, ask) {
+  const o = { mode: "readwrite" };
+  if (!dir.queryPermission || await dir.queryPermission(o) === "granted") return true;
+  return ask ? await dir.requestPermission(o) === "granted" : false;
+}
+// 小さなファイルを書いて、読み直して、消してみる
+async function testDir(dir) {
+  const name = "nami_test.txt", body = "test " + Date.now();
+  await writeFile(dir, name, new Blob([body], { type: "text/plain" }));
+  const back = await (await (await dir.getFileHandle(name)).getFile()).text();
+  await dir.removeEntry(name).catch(() => {});
+  if (back !== body) throw new Error("書いた中身を読み直せませんでした");
+}
+async function writeFile(dir, name, blob) {
+  const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+  try { await w.write(blob); await w.close(); }
+  catch (err) { await w.abort().catch(() => {}); throw err; }
+}
+$("btnDir").onclick = async () => {
+  if (recording || starting) { setStatus("保存先を変えるのは、録画を止めたあとにしてください", true); return; }
+  let dir;
+  try { dir = await window.showDirectoryPicker({ id: "nami-rec", mode: "readwrite" }); }
+  catch (err) {
+    if (!err || err.name !== "AbortError") setStatus("フォルダを選べませんでした（" + (err && err.message || err) + "）", true);
+    return;
+  }
+  try {
+    if (!await dirAllowed(dir, true)) throw new Error("書きこみが許可されませんでした");
+    await testDir(dir);
+    await kvPut("dir", dir);
+    saveDir = dir;
+    setStatus("「" + dir.name + "」に書けることを確かめました。録画はここへ保存します");
+  } catch (err) {
+    setStatus("このフォルダには書けませんでした。別のフォルダを選んでください（" + (err && err.message || err) + "）", true);
+  }
+  showDir(); renderList(); updateInfo();
+  // フォルダを選ぶ画面の間にカメラが止まっていたら、起動し直す
+  const track = stream && stream.getVideoTracks()[0];
+  if (!track || track.readyState !== "live") openCamera();
+};
+
+// 1本をフォルダへ書き、読み直して確かめてから、アプリの中の分を消す
+async function moveSeg(id, dir) {
+  const seg = await dbGetSeg(id);
+  if (!seg || seg.inFolder || !seg.size) return;
+  const keys = await dbChunkKeys(id);
+  const fh = await dir.getFileHandle(fileName(seg), { create: true });
+  const w = await fh.createWritable();
+  let bytes = 0, tail = null;
+  try {
+    for (const k of keys) {      // 一度に全部を読みこまず、かたまりごとに書く
+      const c = await dbGetChunk(k[0], k[1]);
+      await w.write(c.blob);
+      bytes += c.blob.size; tail = c.blob;
+    }
+    await w.close();
+  } catch (err) { await w.abort().catch(() => {}); throw err; }
+  // 大きさと、いちばん最後の中身が同じか
+  const f = await fh.getFile();
+  if (!bytes || f.size !== bytes) throw new Error("書いた大きさが合いません");
+  const n = Math.min(65536, tail.size);
+  const [a, b] = await Promise.all([tail.slice(tail.size - n).arrayBuffer(), f.slice(f.size - n).arrayBuffer()]);
+  const A = new Uint8Array(a), B = new Uint8Array(b);
+  if (A.length !== B.length || A.some((v, i) => v !== B[i])) throw new Error("書いた中身が合いません");
+  seg.inFolder = true; seg.saved = true; seg.dir = dir;
+  await dbMarkMoved(seg);
+}
+// まとまり（1回の録画）の、まだ移していない分を順番に移す。いま撮っている区切りは飛ばす。
+// 失敗してもアプリの中の分は残し、次の区切りのときにもう一度ためす
+function queueMove(session, dir) {
+  moving++;
+  moveChain = moveChain.then(async () => {
+    const list = (await dbListSegs()).filter(s => s.session === session && !s.inFolder && s.size)
+      .filter(s => !(curSeg && curSeg.id === s.id && !curSeg.done));
+    for (const s of list) await moveSeg(s.id, dir);
+    moveFailed = "";
+  }).catch(err => {
+    moveFailed = (err && err.message) || String(err);
+    setStatus("⚠ フォルダへ書き出せませんでした。録画はアプリの中に残しています（" + moveFailed + "）", true);
+  }).then(() => { moving--; });
+  return moveChain;
+}
+async function folderFile(seg) {
+  if (!await dirAllowed(seg.dir, true)) throw new Error("フォルダを見る許可がありません");
+  try { return await (await seg.dir.getFileHandle(fileName(seg))).getFile(); }
+  catch { throw new Error("フォルダに " + fileName(seg) + " がありません。パソコンへ移したあとなら正常です"); }
+}
+// メモ（laps_○○.txt）を、録画と同じ場所へ出す
+async function saveMemo(id, list) {
+  const blob = new Blob([lapsFile(id, list)], { type: "text/plain" }), name = "laps_" + id + ".txt";
+  const s = list.find(x => x.inFolder);
+  if (s) {
+    if (!await dirAllowed(s.dir, true)) throw new Error("フォルダに書く許可がありません");
+    await writeFile(s.dir, name, blob);
+    return "フォルダ「" + s.dir.name + "」";
+  }
+  download(blob, name);
+  return "ダウンロードフォルダ";
 }
 
 // ---------- カメラ ----------
@@ -633,7 +789,11 @@ async function updateInfo() {
   const free = await freeBytes();
   if (free !== null) {
     const perSec = (QUALITY[selQuality.value].bps + 128000) / 8;
-    parts.push("あと およそ<b>" + fmtLong(Math.max(0, free - MIN_FREE) / perSec) + "</b>撮れます");
+    const app = await appBytes();
+    // v3.0：free は「ブラウザの割り当て」で本当の空きではないので、時間の見積もりには使わない
+    if (saveDir && (dirReady || !recording)) parts.push("フォルダへ書き出しながら撮ります（フルHDは1時間 約4.5GB。空きはスマホの設定で確かめてください）");
+    else parts.push("アプリの中だけで撮るので、<b>長くて " + fmtLong(Math.max(0, Math.min(free - MIN_FREE, APP_CAP - app)) / perSec) + "</b>で止まります");
+    if (recording && moveFailed) parts.push("<b style='color:#ffb84d'>⚠ フォルダへ書き出せていません</b>");
   }
   try {
     if (navigator.getBattery) {
@@ -672,6 +832,22 @@ btnRec.onclick = () => {
   } else startRecording();
 };
 
+// 録画を始めてよければ true。フォルダが使えないときは、アプリの中だけで撮るかを聞く
+async function prepareFolder() {
+  dirReady = false; moveFailed = "";
+  if (!canFolder) return true;
+  let why = "保存先のフォルダを選んでいません。";
+  if (saveDir) {
+    try {
+      if (!await dirAllowed(saveDir, true)) throw new Error("許可されませんでした");
+      await testDir(saveDir);
+      return dirReady = true;
+    } catch (err) { why = "フォルダ「" + saveDir.name + "」に書けません（" + (err && err.message || err) + "）。"; }
+  }
+  return confirm(why + "\nこのまま撮ると、録画はアプリの中にたまり、"
+    + fmtSize(APP_CAP) + "（フルHDで約1時間）で自動で止まります。続けますか？");
+}
+
 async function startRecording() {
   if (!stream) return;
   const candidates = [
@@ -684,7 +860,19 @@ async function startRecording() {
   mimeType = candidates.filter(t => !(avoidMp4 && t.includes("mp4"))).find(t => MediaRecorder.isTypeSupported(t)) || "";
   videoChecked = false; videoFails = 0; lastVideoOk = 0; rateMark = null;
 
+  // v3.0：フォルダに本当に書けるかを、録画の前に確かめる（許可の確認は、ボタンを押した直後でないと出せない）
+  starting = true;
+  const goAhead = await prepareFolder();
+  starting = false;
+  if (!goAhead) { setStatus("録画を始めませんでした。「録画の保存先」を確かめてください", true); return; }
+  if (!stream || stream.getVideoTracks()[0].readyState !== "live") await openCamera();
+  if (!stream) return;
+
   const free = await freeBytes();
+  if (await appBytes() > APP_CAP * 0.9) {
+    setStatus("アプリの中に古い録画がたまっています。下の一覧で保存して、消してからやり直してください", true);
+    return;
+  }
   if (free !== null && free < MIN_FREE * 2) {
     setStatus("スマホの空きが足りません。古い録画を消してからやり直してください", true);
     return;
@@ -737,12 +925,12 @@ async function startRecording() {
 }
 
 function stopRecording(message, warn) {
+  clearTimeout(retryTimer); retryCount = 0; idleSince = 0;
   recording = false;
   clearInterval(tickTimer);
   // 止めると最後の分が少し遅れて届く。一覧は、それを書き終えてから作り直す（rec.onstop の中）
   if (recorder && recorder.state !== "inactive") recorder.stop();
   else writeChain.then(refreshAfterStop);
-  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   btnRec.textContent = "● 録画スタート";
   btnRec.classList.remove("recording");
   btnDim.classList.remove("show");
@@ -753,7 +941,18 @@ function stopRecording(message, warn) {
   showVideoHealth(Date.now());   // v2.3：録画を止めたら「映像 ✓」の表示を消す
   setStatus(message, warn);
 }
-function refreshAfterStop() { if (!recording) { renderList(); updateInfo(); } }
+async function refreshAfterStop() {
+  // v3.0：書き終えた区切りをフォルダへ移す（録画中も、10分ごとにここを通る）
+  if (dirReady) {
+    const dir = saveDir, job = queueMove(sessionId, dir);
+    if (!recording && !restarting) { setStatus(statusEl.textContent + "（フォルダへ書き出し中です。画面を消さないでください）", statusEl.classList.contains("warn")); renderList(); }
+    await job;
+    if (!recording && !restarting && !moving && !moveFailed) setStatus("録画をフォルダ「" + dir.name + "」に保存しました（書けたことを確認済み）");
+  }
+  if (recording || starting || restarting) return;
+  if (!moving && wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  renderList(); updateInfo();
+}
 
 // 3・2・1・ピー（ピーの瞬間が録画の0秒）
 function countdown() {
@@ -806,7 +1005,7 @@ async function startSegment() {
     const i = seg.n++;
     seg.size += e.data.size;
     seg.dur = (Date.now() - seg.t0) / 1000;
-    writeChain = writeChain.then(() => dbPutChunk(seg, i, e.data)).catch(onWriteError);
+    writeChain = writeChain.then(() => dbPutChunk(seg, i, e.data)).then(() => { writeErrs = 0; }).catch(onWriteError);
     // v2.1：はじめの約10秒ぶんで、映像が入っているかを確かめる
     if (!videoChecked && seg.probe) {
       seg.probe.push(e.data);
@@ -814,7 +1013,9 @@ async function startSegment() {
     }
   };
   rec.onstop = () => {
-    writeChain = writeChain.then(() => dbPutSeg(seg)).catch(onWriteError).then(refreshAfterStop);
+    seg.done = true;   // もう書き足されない＝フォルダへ移してよい
+    // フォルダへ移すのは時間がかかるので、続きの録画の書きこみを待たせない
+    writeChain = writeChain.then(() => dbPutSeg(seg)).catch(onWriteError).then(() => { refreshAfterStop().catch(() => {}); });
   };
   rec.onerror = () => { if (recording) restartAfterTrouble(); };
   rec.start(CHUNK_MS);
@@ -878,9 +1079,10 @@ async function checkVideo(seg, rec, chunks) {
 // 映像が入っていないと分かったとき：mp4 なら webm に切りかえて録り直す。それでもだめなら知らせる
 function onNoVideo() {
   videoFails++;
-  // v2.3：この録画で一度は映像が録れていた（＝形式は合っている）なら、形式は変えずにカメラを開き直す（2回まで）。
+  // v2.3：この録画で一度は映像が録れていた（＝形式は合っている）なら、形式は変えずにカメラを開き直す。
   // 録画の途中で映像が止まったときは、海に入っていて画面を見られないので、知らせるだけにしない
-  if (lastVideoOk && videoFails <= 3) {
+  // v3.0：回数の上限をなくした。映像が戻るまで、30秒ごとの見張りのたびに開き直す
+  if (lastVideoOk) {
     setStatus("⚠ 映像が止まっていたので、カメラを開き直して続きを撮っています", true);
     restartAfterTrouble(true);
     return;
@@ -915,16 +1117,19 @@ function noVideoAlarm(html) {
   if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 300]);
 }
 
-let writeFailed = false;
+// v3.0：1回書けなかっただけでは止めない。区切りを新しくして続け、続けて5回だめなら止める
+let writeFailed = false, writeErrs = 0;
 function onWriteError() {
   if (writeFailed) return;
   writeFailed = true;
-  if (recording) stopRecording("⚠ スマホの中に保存できなくなったので止めました。空き容量を確認してください", true);
   setTimeout(() => { writeFailed = false; }, 3000);
+  if (!recording) return;
+  if (++writeErrs >= 5) stopRecording("⚠ スマホの中に保存できなくなったので止めました。空き容量を確認してください", true);
+  else restartAfterTrouble();
 }
 
 // 0.5秒ごと：時間の表示・区切りの交代・空き容量の見張り
-let lastCheck = 0;
+let lastCheck = 0, idleSince = 0;
 function tick() {
   if (!recording) return;
   const now = Date.now();
@@ -945,12 +1150,20 @@ function tick() {
     }
   }
   showVideoHealth(now);
+  // v3.0：理由が分からなくても、録画係が5秒以上止まったままなら、続きを撮り直す
+  if (recorder && recorder.state === "recording") idleSince = 0;
+  else if (!idleSince) idleSince = now;
+  else if (now - idleSince > 5000) { idleSince = 0; restartAfterTrouble(); }
   if (curSeg && recorder && recorder.state === "recording" && now - curSeg.t0 >= SEG_SEC * 1000) {
     recorder.stop();
     startSegment().catch(() => restartAfterTrouble());
   }
-  if (now - lastCheck > 30000) {
+  if (now - lastCheck > Math.min(30000, SEG_SEC * 1000)) {
     lastCheck = now;
+    appBytes().then(app => {
+      if (recording && app > APP_CAP)
+        stopRecording("⚠ アプリの中にためられる上限になったので止めました。早めに保存してください", true);
+    }).catch(() => {});
     updateInfo().then(free => {
       if (recording && free !== null && free < MIN_FREE)
         stopRecording("⚠ スマホの空きがなくなりそうなので止めました", true);
@@ -973,27 +1186,33 @@ function showVideoHealth(now) {
 // 区切りごとに「ピーから何秒目か」を持っているので、間があいても時計とはずれない
 function onTrackLost() { if (recording) restartAfterTrouble(); }
 
-let restarting = false;
+let restarting = false, retryTimer = null, retryCount = 0;
 async function restartAfterTrouble(forceReopen) {
   if (restarting || !recording) return;
   if (document.visibilityState !== "visible") return; // 戻ってきたときにやり直す
   restarting = true;
-  gaps++;
+  clearTimeout(retryTimer);
+  if (!retryCount) gaps++;
   try {
     if (recorder && recorder.state !== "inactive") recorder.stop();
     const track = stream && stream.getVideoTracks()[0];
     // v2.3：映像が止まっていたときは、カメラがまだ動いているように見えても開き直す
     if (forceReopen || !track || track.readyState !== "live" || track.muted) {
       recording = false;            // openCamera は録画中は動かないので、いったん外す
-      await openCamera();
-      recording = true;
+      try { await openCamera(); } finally { recording = true; }
+      btnRec.disabled = false;      // 開けなかったときも「止める」は押せるように
       if (!stream) throw new Error("camera");
     }
     await startSegment();
     await keepScreenOn();
+    retryCount = 0;
+    if ($("dimCover").classList.contains("show")) preview.srcObject = null;   // 暗い画面のままなら、映像は出さない
     setStatus("途中で切れましたが、続きを撮っています", true);
   } catch {
-    stopRecording("⚠ カメラが使えなくなったので止めました", true);
+    // v3.0：あきらめない。5秒後、そのあとは15秒ごとに、「止める」が押されるまでやり直す
+    retryCount++;
+    setStatus("⚠ カメラが使えません。自動でやり直しています（" + retryCount + "回目）", true);
+    retryTimer = setTimeout(restartAfterTrouble, retryCount === 1 ? 5000 : 15000, true);
   }
   restarting = false;
 }
@@ -1180,7 +1399,7 @@ async function renderList() {
     const list = groups.get(id).sort((a, b) => a.no - b.no);
     const last = list[list.length - 1];
     const size = list.reduce((a, s) => a + s.size, 0);
-    total += size;
+    total += list.filter(s => !s.inFolder).reduce((a, s) => a + s.size, 0);
     const isNow = recording && id === sessionId;
 
     const box = document.createElement("div");
@@ -1190,7 +1409,10 @@ async function renderList() {
     ttl.textContent = id.slice(4, 6) + "/" + id.slice(6, 8) + " " + id.slice(9, 11) + ":" + id.slice(11, 13) + " の録画" + (isNow ? "（いま撮っています）" : "");
     const sub = document.createElement("div");
     sub.className = "sub";
-    const unsaved = list.filter(s => !s.saved);
+    const inDir = list.filter(s => s.inFolder);
+    // フォルダが選んであれば、フォルダへ移していない分ぜんぶが「まだ」。なければダウンロードに出していない分
+    const rest = list.filter(s => !s.inFolder);
+    const unsaved = saveDir ? rest : rest.filter(s => !s.saved);
     // v2.3：映像が入っていない区切り（1秒あたり60KB未満＝音だけの大きさ）を数える
     const noVid = list.filter(s => isNoVideo(s));
     if (noVid.length) {
@@ -1201,38 +1423,46 @@ async function renderList() {
     }
     sub.textContent = "長さ " + fmtClock(last.offset + last.dur) + "　／　" + list.length + "本　／　" + fmtSize(size)
       + (last.w ? "　／　" + last.w + "×" + last.h : "")
-      + "　／　" + (unsaved.length ? "保存済み " + (list.length - unsaved.length) + "/" + list.length + "本" : "✅ ぜんぶ保存済み");
+      + "　／　" + (inDir.length === list.length ? "✅ ぜんぶフォルダに保存済み（確認済み）"
+        : (inDir.length ? "フォルダに保存済み " + inDir.length + "/" + list.length + "本" : "⚠ アプリの中だけにあります")
+          + (list.some(s => s.saved && !s.inFolder) ? "・ダウンロードに出した分あり（届いたか確かめてください）" : ""));
     box.append(ttl, sub);
 
     const btns = document.createElement("div");
     btns.className = "btns";
     const bSave = document.createElement("button");
     // 保存したものをもう一度出すと、スマホが「(1)」付きの別ファイルを作ってしまう。まだの分だけ出す
-    const saveLabel = !unsaved.length ? "💾 もう一度ぜんぶ保存"
+    const saveLabel = !rest.length ? "📝 ラップのメモをフォルダに保存"
+      : !unsaved.length ? "💾 もう一度ぜんぶ保存"
       : unsaved.length < list.length ? "💾 まだの" + unsaved.length + "本を保存" : "💾 ぜんぶ保存";
     bSave.textContent = saveLabel;
-    bSave.onclick = () => {
+    bSave.onclick = async () => {
+      if (!rest.length) { bMemo.onclick(); return; }
+      if (saveDir) { moveAll(id, saveDir, bSave); return; }
       if (!unsaved.length && !confirm("ぜんぶ保存済みです。もう一度保存すると、名前に「(1)」が付いた同じファイルができます。続けますか？")) return;
-      saveAll(id, list, unsaved.length ? unsaved : list, bSave, saveLabel);
+      saveAll(id, list, unsaved.length ? unsaved : rest, bSave, saveLabel);
     };
     const bMemo = document.createElement("button");
     bMemo.textContent = "📝 メモだけ保存";
-    bMemo.onclick = () => {
-      download(new Blob([lapsFile(id, list)], { type: "text/plain" }), "laps_" + id + ".txt");
-      setStatus("メモ（laps_" + id + ".txt）をダウンロードフォルダに保存しました");
+    bMemo.onclick = async () => {
+      try { setStatus("メモ（laps_" + id + ".txt）を" + await saveMemo(id, list) + "に保存しました"); }
+      catch (err) { setStatus("メモを保存できませんでした（" + (err && err.message || err) + "）", true); }
     };
+    bMemo.hidden = !rest.length;   // 全部フォルダにあるときは、左のボタンがメモの保存になる
     const bFiles = document.createElement("button");
     bFiles.textContent = "▶ 1本ずつ見る";
     const bDel = document.createElement("button");
     bDel.className = "del";
     bDel.textContent = "🗑";
     bDel.onclick = async () => {
-      if (!confirm("この録画（" + list.length + "本・" + fmtSize(size) + "）をスマホから消します。\nパソコンへ移したあとですか？")) return;
+      if (!confirm(rest.length
+        ? "この録画のうち " + rest.length + "本は、アプリの中にしかないかもしれません。消すと元に戻せません。\nパソコンやダウンロードフォルダで、再生できるのを確かめましたか？"
+        : "この録画を一覧から消します（書き写したラップも消えます）。\nフォルダの中の録画ファイルは消えません。")) return;
       for (const s of list) await dbDeleteSeg(s.id);
       localStorage.removeItem(lapsKey(id));
       renderList(); updateInfo();
     };
-    if (isNow) bSave.disabled = bMemo.disabled = bDel.disabled = true;
+    if (isNow || moving) bSave.disabled = bMemo.disabled = bDel.disabled = true;
     btns.append(bSave, bMemo, bFiles, bDel);
     box.append(btns);
 
@@ -1242,7 +1472,7 @@ async function renderList() {
     for (const s of list) {
       const row = document.createElement("div");
       const name = document.createElement("span");
-      name.textContent = (s.saved ? "✅ " : "") + pad(s.no) + "本目　" + fmtClock(s.offset) + " から　" + fmtSize(s.size) + (isNoVideo(s) ? "　⚠ 映像なし" : "");
+      name.textContent = (s.inFolder ? "✅ " : s.saved ? "📤 " : "") + pad(s.no) + "本目　" + fmtClock(s.offset) + " から　" + fmtSize(s.size) + (isNoVideo(s) ? "　⚠ 映像なし" : "");
       if (isNoVideo(s)) name.style.color = "#ff8a80";
       const bPlay = document.createElement("button");
       bPlay.textContent = "▶";
@@ -1250,6 +1480,7 @@ async function renderList() {
       const bOne = document.createElement("button");
       bOne.textContent = "💾";
       bOne.onclick = async () => { await downloadSeg(s); renderList(); };
+      bOne.hidden = !!s.inFolder;
       row.append(name, bPlay, bOne);
       files.append(row);
     }
@@ -1537,13 +1768,36 @@ document.addEventListener("visibilitychange", () => {
 let playURL = null;
 async function playSeg(seg, at = 0) {
   if (playURL) URL.revokeObjectURL(playURL);
-  playURL = URL.createObjectURL(await dbGetBlob(seg));
+  playURL = null;
+  try { playURL = URL.createObjectURL(await dbGetBlob(seg)); }
+  catch (err) { setStatus("再生できませんでした（" + (err && err.message || err) + "）", true); alert(statusEl.textContent); return; }
   const v = $("playVideo");
   v.className = seg.rot === "左" ? "rotL" : seg.rot === "右" ? "rotR" : "";
   v.src = playURL;
   if (at > 0) v.addEventListener("loadedmetadata", () => { v.currentTime = at; }, { once: true });
   $("playCover").classList.add("show");
-  v.play().catch(() => {});
+  let playErr = "";
+  v.play().catch(err => { playErr = err && err.name || "Error"; });
+  explainPlay(v, seg, playURL, () => playErr);
+}
+// v3.0：再生が黒いときに「映像が入っていない」のか「入っているのに出せない」のかを文字で出す
+async function explainPlay(v, seg, url, playErr) {
+  const info = $("playInfo");
+  const say = (text, bad) => { info.textContent = text; info.style.color = bad ? "#ff8a80" : "#a9c9d6"; };
+  say("録画を読みこんでいます…");
+  const t0 = Date.now();
+  while (playURL === url) {
+    await wait(500);
+    if (playURL !== url) return;     // とじた・別の録画を開いた
+    const sec = (Date.now() - t0) / 1000;
+    const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : -1;
+    const memo = "（" + extOf(seg.type) + "・" + fmtSize(seg.size) + "・" + v.videoWidth + "×" + v.videoHeight + "・コマ" + q + "・状態" + v.readyState + "）";
+    if (v.error) return say("⚠ このスマホでは再生できませんでした。録画は消さないでください。番号" + v.error.code + memo, true);
+    if (v.readyState >= 1 && !v.videoWidth) return say("⚠ この録画には映像が入っていません（音だけです）" + memo, true);
+    if (v.currentTime > 1.5 && q !== 0) return say("映像あり " + v.videoWidth + "×" + v.videoHeight);
+    if (playErr() === "NotAllowedError" && v.paused) say("▶ を押すと再生します");
+    else if (sec > 8 && !v.paused) say("⚠ 映像は入っていますが、画面に出せていないようです。パソコンでは見られるかもしれないので、消さないでください" + memo, true);
+  }
 }
 $("playClose").onclick = () => {
   $("playVideo").pause();
@@ -1568,6 +1822,23 @@ async function downloadSeg(seg) {
   await dbPutSeg(seg);
 }
 
+// v3.0：アプリの中に残っている分を、選んだフォルダへ移す
+async function moveAll(id, dir, btn) {
+  btn.disabled = true; btn.textContent = "フォルダへ書き出し中…";
+  try {
+    if (!await dirAllowed(dir, true)) throw new Error("フォルダに書く許可がありません");
+    await keepScreenOn();
+    await queueMove(id, dir);
+    if (!moveFailed) {
+      const list = (await dbListSegs()).filter(s => s.session === id && s.size).sort((a, b) => a.no - b.no);
+      await saveMemo(id, list);
+      setStatus("フォルダ「" + dir.name + "」に保存しました（書けたことを確認済み）");
+    }
+  } catch (err) { setStatus("⚠ 書き出せませんでした。録画はアプリの中に残っています（" + (err && err.message || err) + "）", true); }
+  if (!recording && !starting && wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  renderList(); updateInfo();
+}
+
 const wait = ms => new Promise(r => setTimeout(r, ms));
 async function saveAll(id, list, targets, btn, label) {
   btn.disabled = true;
@@ -1579,7 +1850,7 @@ async function saveAll(id, list, targets, btn, label) {
   download(new Blob([lapsFile(id, list)], { type: "text/plain" }), "laps_" + id + ".txt");
   btn.textContent = label;
   btn.disabled = false;
-  setStatus("ダウンロードフォルダに保存しました。「" + id + "」が名前に入ったファイルを、全部パソコンへ移してください");
+  setStatus("ダウンロードフォルダに出しました。ファイルがあるか確かめてから、「" + id + "」が名前に入ったファイルを、全部パソコンへ移してください");
   renderList();
 }
 
@@ -1641,6 +1912,8 @@ function lapsFile(id, list) {
   }
   // 中身が1つも書かれなかった区切り（始めた直後に閉じた等）は片付ける
   for (const s of await dbListSegs()) if (!s.size) await dbDeleteSeg(s.id);
+  try { saveDir = canFolder ? (await kvGet("dir")) || null : null; } catch { /* 選び直してもらう */ }
+  showDir();
   renderList();
   openCamera();
 })();
