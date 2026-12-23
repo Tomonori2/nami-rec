@@ -290,7 +290,7 @@
 
 <script>
 "use strict";
-const VERSION = "3.0";
+const VERSION = "3.1";
 document.getElementById("verBadge").textContent = "v" + VERSION;
 
 // ---------- 調整できる数字 ----------
@@ -1020,6 +1020,7 @@ async function startSegment() {
   rec.onerror = () => { if (recording) restartAfterTrouble(); };
   rec.start(CHUNK_MS);
   recorder = rec;
+  seg.look = lookNow();
   curSeg = seg;
 }
 
@@ -1128,6 +1129,30 @@ function onWriteError() {
   else restartAfterTrouble();
 }
 
+// v3.1：録画中にスマホの向き（たて・よこ）が変わったら、そこで区切って新しいファイルにする。
+// mp4 は最初に「たて1080×1920」などの名札を付けるので、途中で変わると、その先が灰色になって見られない（12/24 に実際に起きた）
+function lookNow() {
+  const track = stream && stream.getVideoTracks()[0], set = track ? track.getSettings() : {};
+  const tall = (w, h) => w && h && w !== h ? h > w : null;
+  return {
+    screen: screen.orientation && screen.orientation.type ? screen.orientation.type.startsWith("portrait") : null,
+    cam: tall(set.width, set.height),
+    view: preview.srcObject ? tall(preview.videoWidth, preview.videoHeight) : null   // 暗い画面の間は分からない
+  };
+}
+let turnSeen = 0;
+function turned() {
+  if (!curSeg || !recorder || recorder.state !== "recording" || restarting || Date.now() - curSeg.t0 < 1000) { turnSeen = 0; return false; }
+  const now = lookNow(), was = curSeg.look || (curSeg.look = now);
+  let diff = false;
+  for (const k in now) {
+    if (now[k] === null) continue;
+    if (was[k] === null) was[k] = now[k]; else if (was[k] !== now[k]) diff = true;
+  }
+  turnSeen = diff ? turnSeen + 1 : 0;   // 回している途中で何度も区切らないよう、2回続いたら
+  return turnSeen >= 2;
+}
+
 // 0.5秒ごと：時間の表示・区切りの交代・空き容量の見張り
 let lastCheck = 0, idleSince = 0;
 function tick() {
@@ -1154,7 +1179,9 @@ function tick() {
   if (recorder && recorder.state === "recording") idleSince = 0;
   else if (!idleSince) idleSince = now;
   else if (now - idleSince > 5000) { idleSince = 0; restartAfterTrouble(); }
-  if (curSeg && recorder && recorder.state === "recording" && now - curSeg.t0 >= SEG_SEC * 1000) {
+  const turn = turned();
+  if (curSeg && recorder && recorder.state === "recording" && (turn || now - curSeg.t0 >= SEG_SEC * 1000)) {
+    if (turn) { turnSeen = 0; setStatus("スマホの向きが変わったので、ここで動画を区切りました。録画は続いています"); }
     recorder.stop();
     startSegment().catch(() => restartAfterTrouble());
   }
@@ -1769,7 +1796,8 @@ let playURL = null;
 async function playSeg(seg, at = 0) {
   if (playURL) URL.revokeObjectURL(playURL);
   playURL = null;
-  try { playURL = URL.createObjectURL(await dbGetBlob(seg)); }
+  let blob;
+  try { blob = await dbGetBlob(seg); playURL = URL.createObjectURL(blob); }
   catch (err) { setStatus("再生できませんでした（" + (err && err.message || err) + "）", true); alert(statusEl.textContent); return; }
   const v = $("playVideo");
   v.className = seg.rot === "左" ? "rotL" : seg.rot === "右" ? "rotR" : "";
@@ -1778,27 +1806,152 @@ async function playSeg(seg, at = 0) {
   $("playCover").classList.add("show");
   let playErr = "";
   v.play().catch(err => { playErr = err && err.name || "Error"; });
-  explainPlay(v, seg, playURL, () => playErr);
+  explainPlay(v, seg, playURL, () => playErr, blob);
 }
 // v3.0：再生が黒いときに「映像が入っていない」のか「入っているのに出せない」のかを文字で出す
-async function explainPlay(v, seg, url, playErr) {
+async function explainPlay(v, seg, url, playErr, blob) {
   const info = $("playInfo");
   const say = (text, bad) => { info.textContent = text; info.style.color = bad ? "#ff8a80" : "#a9c9d6"; };
   say("録画を読みこんでいます…");
   const t0 = Date.now();
+  let lastAt = -1, lastMove = Date.now();
   while (playURL === url) {
     await wait(500);
     if (playURL !== url) return;     // とじた・別の録画を開いた
+    // v3.1：フォルダの録画が7秒ほどで止まることがある（12/24）。止まったら、少しずつ読む方法に変えて続きを出す
+    if (v.currentTime !== lastAt || v.paused || v.seeking) { if (v.currentTime !== lastAt || v.paused) lastMove = Date.now(); lastAt = v.currentTime; }
+    const early = v.ended && v.currentTime < seg.dur - 3;
+    if (canPieces(seg) && lastAt > 0.5 && (early || v.error || Date.now() - lastMove > 3000)) {
+      say("続きを読みこんでいます…");
+      try { await playPieces(v, seg, blob, lastAt); return; }
+      catch (err) {
+        if (playURL) say("⚠ 途中で止まりました。「Files」アプリで、保存先のフォルダから開いてください（録画は残っています）", true);
+        return;
+      }
+    }
     const sec = (Date.now() - t0) / 1000;
     const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : -1;
     const memo = "（" + extOf(seg.type) + "・" + fmtSize(seg.size) + "・" + v.videoWidth + "×" + v.videoHeight + "・コマ" + q + "・状態" + v.readyState + "）";
     if (v.error) return say("⚠ このスマホでは再生できませんでした。録画は消さないでください。番号" + v.error.code + memo, true);
     if (v.readyState >= 1 && !v.videoWidth) return say("⚠ この録画には映像が入っていません（音だけです）" + memo, true);
-    if (v.currentTime > 1.5 && q !== 0) return say("映像あり " + v.videoWidth + "×" + v.videoHeight);
+    if (v.currentTime > 1.5 && q !== 0) { say("映像あり " + v.videoWidth + "×" + v.videoHeight); continue; }
     if (playErr() === "NotAllowedError" && v.paused) say("▶ を押すと再生します");
     else if (sec > 8 && !v.paused) say("⚠ 映像は入っていますが、画面に出せていないようです。パソコンでは見られるかもしれないので、消さないでください" + memo, true);
   }
 }
+// v3.1：mp4 を約3秒ずつの部品に分けて読み、順番に渡して再生する
+function canPieces(seg) { return !!window.MediaSource && (seg.type || "").includes("mp4"); }
+// 箱（mp4 の部品）を名前でたどる。path は ["moov","trak"] のように書く
+function mp4Boxes(dv, from, to) {
+  const out = [];
+  for (let p = from; p + 8 <= to;) {
+    let size = dv.getUint32(p), head = 8;
+    if (size === 1 && p + 16 <= to) { size = dv.getUint32(p + 8) * 4294967296 + dv.getUint32(p + 12); head = 16; }
+    if (size < head) break;
+    out.push({ name: String.fromCharCode(dv.getUint8(p + 4), dv.getUint8(p + 5), dv.getUint8(p + 6), dv.getUint8(p + 7)), at: p, body: p + head, size, end: p + size });
+    p += size;
+  }
+  return out;
+}
+function mp4Find(dv, box, ...path) {
+  let list = [box];
+  for (const n of path) list = list.flatMap(b => mp4Boxes(dv, b.body, Math.min(b.end, dv.byteLength)).filter(x => x.name === n));
+  return list;
+}
+async function mp4Pieces(file) {
+  const view = async (a, b) => new DataView(await file.slice(a, b).arrayBuffer());
+  let head = await view(0, 65536), moov = mp4Boxes(head, 0, head.byteLength).find(b => b.name === "moov");
+  if (!moov || moov.end > head.byteLength) throw new Error("moov");
+  let codec = "", track = 0, scale = 0, audio = false;
+  for (const tr of mp4Find(head, moov, "trak")) {
+    const mdhd = mp4Find(head, tr, "mdia", "mdhd")[0], tkhd = mp4Find(head, tr, "tkhd")[0], stsd = mp4Find(head, tr, "mdia", "minf", "stbl", "stsd")[0];
+    const kind = mp4Boxes(head, stsd.body + 8, stsd.end)[0];
+    if (kind.name === "avc1" || kind.name === "avc3") {
+      const avcC = mp4Boxes(head, kind.body + 78, kind.end).find(b => b.name === "avcC");
+      codec = kind.name + "." + [1, 2, 3].map(i => head.getUint8(avcC.body + i).toString(16).padStart(2, "0")).join("");
+      track = head.getUint32(tkhd.body + (head.getUint8(tkhd.body) ? 20 : 12));
+      scale = head.getUint32(mdhd.body + (head.getUint8(mdhd.body) ? 20 : 12));
+    } else if (kind.name === "mp4a") audio = "mp4a.40.2";
+    else if (kind.name === "Opus") audio = "opus";
+  }
+  if (!codec || !scale) throw new Error("codec");
+  const pieces = [];
+  let p = moov.end;
+  while (p + 8 <= file.size) {
+    let dv = await view(p, p + 16384), b = mp4Boxes(dv, 0, dv.byteLength)[0];
+    if (!b) break;
+    if (b.name === "moof") {
+      if (b.size + 16 > dv.byteLength) dv = await view(p, p + b.size + 16);
+      const md = mp4Boxes(dv, b.end, dv.byteLength)[0];
+      if (!md || p + md.end > file.size) break;      // 最後が書きかけなら、そこまで
+      for (const tf of mp4Find(dv, b, "traf")) {
+        const id = dv.getUint32(mp4Find(dv, tf, "tfhd")[0].body + 4), td = mp4Find(dv, tf, "tfdt")[0];
+        if (id !== track) continue;
+        const t = dv.getUint8(td.body) ? dv.getUint32(td.body + 4) * 4294967296 + dv.getUint32(td.body + 8) : dv.getUint32(td.body + 4);
+        pieces.push({ from: p, to: p + md.end, t: t / scale });
+      }
+      p += md.end;
+    } else p += b.size;
+  }
+  if (!pieces.length) throw new Error("moof");
+  return { type: 'video/mp4; codecs="' + codec + (audio ? "," + audio : "") + '"', head: file.slice(0, moov.end), pieces };
+}
+async function playPieces(v, seg, file, at) {
+  const m = await mp4Pieces(file);
+  if (!MediaSource.isTypeSupported(m.type)) throw new Error(m.type);
+  const ms = new MediaSource(), url = URL.createObjectURL(ms);
+  if (!playURL) return URL.revokeObjectURL(url);     // 調べている間に閉じられた
+  URL.revokeObjectURL(playURL);
+  playURL = url;
+  const opened = new Promise(ok => ms.addEventListener("sourceopen", ok, { once: true }));
+  v.src = url;
+  await opened;
+  const sb = ms.addSourceBuffer(m.type);
+  const put = async (what) => {
+    const buf = what instanceof Blob ? await what.arrayBuffer() : null;
+    if (playURL !== url) return;
+    await new Promise(ok => {
+      sb.addEventListener("updateend", ok, { once: true });
+      if (buf) sb.appendBuffer(buf); else sb.remove(what[0], what[1]);
+    });
+    if (v.error && playURL === url) throw v.error;
+  };
+  await put(m.head);
+  ms.duration = Math.max(seg.dur, m.pieces[m.pieces.length - 1].t + 0.1);
+  const pieceAt = t => { let i = m.pieces.findIndex(x => x.t > t + 0.05); return Math.max(0, (i < 0 ? m.pieces.length : i) - 1); };
+  let next = pieceAt(at), want = -1;
+  v.currentTime = at;
+  v.play().catch(() => {});
+  (async () => {
+    while (playURL === url) {
+      if (v.error) break;
+      const t = v.currentTime;
+      let end = -1;
+      for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t + 0.3 && v.buffered.end(i) > t + 0.05) end = v.buffered.end(i);
+      const tail = v.ended || t >= ms.duration - 0.3;
+      if (end >= 0) want = -1;
+      else if (!tail) {
+        const w = pieceAt(t);
+        if (w !== want) next = want = w;      // 飛んだ先から読み直す
+        else for (let i = 0; i < v.buffered.length; i++) {   // 読んだのに少しすき間があるときは、すき間を飛びこす
+          const st = v.buffered.start(i);
+          if (st > t && st < t + 5) { v.currentTime = st + 0.01; break; }
+        }
+      }
+      if (next < m.pieces.length && end - t < 15 && !(end < 0 && next > want + 2)) {
+        await put(file.slice(m.pieces[next].from, m.pieces[next].to));
+        next++;
+        if (t > 30 && playURL === url && v.buffered.length && v.buffered.start(0) < t - 25) await put([0, t - 15]);   // 見終わった分は捨てる
+        if (next >= m.pieces.length && playURL === url && ms.readyState === "open") ms.endOfStream();
+      } else await wait(300);
+    }
+  })().catch(() => {
+    if (playURL === url) { const i = $("playInfo"); i.textContent = "⚠ 途中で止まりました。「Files」アプリで、保存先のフォルダから開いてください（録画は残っています）"; i.style.color = "#ff8a80"; }
+  });
+  const info = $("playInfo");
+  info.textContent = "映像あり（少しずつ読む方法で再生中）"; info.style.color = "#a9c9d6";
+}
+
 $("playClose").onclick = () => {
   $("playVideo").pause();
   $("playVideo").removeAttribute("src");
